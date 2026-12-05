@@ -463,7 +463,8 @@ class HalfHelmHead
             base_status_ = incoming;
             has_base = true;
             last_base_us = now_us;
-            topic_bullet_count_.Publish(base_status_.bullet_count, now_us);
+            uint16_t bullet_cnt = base_status_.bullet_count;
+            topic_bullet_count_.Publish(bullet_cnt, now_us);
           }
         }
       }
@@ -485,7 +486,7 @@ class HalfHelmHead
       const float ins_yaw_gyro = param_.yaw_imu_reverse ? -gyro_.z() : gyro_.z();
       const float ins_pit_gyro = param_.pit_imu_reverse ? -gyro_.y() : gyro_.y();
 
-      const float pit_joint_rel = WrapPi(fb_pit.abs_angle - param_.pit_zero);
+      float pit_joint_rel = WrapPi(fb_pit.abs_angle - param_.pit_zero);
       topic_pit_angle_.Publish(pit_joint_rel, now_us);
 
       const bool imu_valid =
