@@ -40,6 +40,7 @@ struct HalfHelmHeadParam
   LibXR::PID<float>::Param pid_neck_omega = {1.0f, 3.0f, 20.0f, 0.0f, 0.1f, 4.0f, false};
   float neck_mit_kp = 0.0f;
   float neck_mit_kd = 0.0f;
+  bool neck_use_pos_mode = true;      ///< true: DM POS_MODE (0x100+id); false: MIT 串级
 
   // Pitch 与 Neck 限位/缩头互锁参数
   float pit_zero = 0.0f;
@@ -280,8 +281,8 @@ class HalfHelmHead
     pid_neck_omega_.Reset();
   }
 
-  static void DriveNeckDM(Motor& motor, const Motor::Feedback& fb, float torque,
-                          float mit_kp, float mit_kd, LibXR::PID<float>& pid_ang,
+  static void DriveNeckDM(Motor& motor, const Motor::Feedback& fb,
+                          const Motor::MotorCmd& cmd, LibXR::PID<float>& pid_ang,
                           LibXR::PID<float>& pid_vel)
   {
     if (fb.temp > 90.0f)
@@ -305,11 +306,6 @@ class HalfHelmHead
     }
     else
     {
-      Motor::MotorCmd cmd{};
-      cmd.mode = Motor::ControlMode::MODE_MIT;
-      cmd.kp = mit_kp;
-      cmd.kd = mit_kd;
-      cmd.torque = torque;
       motor.Control(cmd);
     }
   }
@@ -654,13 +650,26 @@ class HalfHelmHead
         pit_cmd.velocity = pit_curr;
         motor_pit_.Control(pit_cmd);
 
-        // 控制 Neck (DM4310 MODE_MIT)
-        const float neck_omega_sp =
-            pid_neck_angle_.Calculate(neck_ramp_val_, fb_neck.position, dt);
-        const float neck_torque =
-            pid_neck_omega_.Calculate(neck_omega_sp, fb_neck.omega, dt);
-        DriveNeckDM(motor_neck_, fb_neck, neck_torque, param_.neck_mit_kp,
-                    param_.neck_mit_kd, pid_neck_angle_, pid_neck_omega_);
+        // 控制 Neck (POS_MODE 或 MIT 串级)
+        Motor::MotorCmd neck_cmd{};
+        if (param_.neck_use_pos_mode)
+        {
+          neck_cmd.mode = Motor::ControlMode::MODE_POSITION;
+          neck_cmd.position = neck_goal;
+          neck_cmd.velocity = param_.neck_ramp_rate;
+        }
+        else
+        {
+          const float neck_omega_sp =
+              pid_neck_angle_.Calculate(neck_ramp_val_, fb_neck.position, dt);
+          const float neck_torque =
+              pid_neck_omega_.Calculate(neck_omega_sp, fb_neck.omega, dt);
+          neck_cmd.mode = Motor::ControlMode::MODE_MIT;
+          neck_cmd.kp = param_.neck_mit_kp;
+          neck_cmd.kd = param_.neck_mit_kd;
+          neck_cmd.torque = neck_torque;
+        }
+        DriveNeckDM(motor_neck_, fb_neck, neck_cmd, pid_neck_angle_, pid_neck_omega_);
 
         // 发射意愿组合: 缩头时强制 STOP; 站立且 READY 时扳机按下则升级为 FIRE
         if ((req_neck == HelmInfantry::NeckCmd::STAND) && base_fresh)
