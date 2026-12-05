@@ -6,7 +6,9 @@ module_description: 2026 半舵缩头步兵上板控制模块：GM6020 Pitch + D
 depends:
 - QDU-Robomaster/Motor@same-or-dev
 - QDU-Robomaster/CMD@same-or-dev
+- QDU-Robomaster/Referee@same-or-dev
 - SCNU-Vanguard/VescMotor@same-or-dev
+- SCNU-Vanguard/NeckGimbal@same-or-dev
 === END MANIFEST === */
 // clang-format on
 
@@ -16,8 +18,10 @@ depends:
 #include <cstdint>
 
 #include "CMD.hpp"
+#include "GimbalMbc.hpp"
 #include "HelmProtocol.hpp"
 #include "Motor.hpp"
+#include "RefereeTypes.hpp"
 #include "VescMotor.hpp"
 #include "event.hpp"
 #include "libxr_def.hpp"
@@ -68,6 +72,8 @@ struct HalfHelmHeadParam
   float ai_yaw_rate = 6.0f;
   float ai_pit_rate = 3.0f;
   float ai_yaw_safe_gate = 1.5708f;
+  float ai_ff_omega_limit = 8.0f;
+  float ai_ff_accel_limit = 80.0f;
   bool pit_imu_reverse = false;
   bool yaw_imu_reverse = false;
 
@@ -96,9 +102,14 @@ struct HalfHelmHeadParam
   const char* base_status_topic = "helm_base_status";
   const char* pit_angle_topic = "pitchmotor_angle";
   const char* bullet_count_topic = "launcher_bullet_count";
+  const char* robot_game_ref_topic = "robot_game_ref";
 
   uint32_t task_stack_depth = 2048U;
   LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+
+  float pit_lc = 0.0f;
+  float pit_theta = 0.0f;
+  GimbalMbc::Param mbc{};
 };
 
 /**
@@ -146,12 +157,17 @@ class HalfHelmHead
         pid_pit_omega_(param.pid_pit_omega),
         pid_neck_angle_(param.pid_neck_angle),
         pid_neck_omega_(param.pid_neck_omega),
+        mbc_(param.mbc),
+        mbc_pit_valid_(param.mbc.enable_pit && GimbalMbc::Valid(param.mbc)),
         topic_ctrl_sync_(
             LibXR::Topic::CreateTopic<HelmInfantry::HelmCtrlSync>(param.ctrl_sync_topic)),
         topic_base_status_(
             LibXR::Topic::CreateTopic<HelmInfantry::HelmBaseStatus>(param.base_status_topic)),
         topic_pit_angle_(LibXR::Topic::CreateTopic<float>(param.pit_angle_topic)),
-        topic_bullet_count_(LibXR::Topic::CreateTopic<uint16_t>(param.bullet_count_topic))
+        topic_bullet_count_(LibXR::Topic::CreateTopic<uint16_t>(param.bullet_count_topic)),
+        topic_robot_game_ref_(
+            LibXR::Topic::CreateTopic<RefereeTypes::RobotGameRefereePack>(
+                param.robot_game_ref_topic))
   {
     auto lost_cb = LibXR::Callback<uint32_t>::Create(
         [](bool in_isr, HalfHelmHead* self, uint32_t)
@@ -205,6 +221,7 @@ class HalfHelmHead
     {
       case Mode::RELAX:
         enabled_ = false;
+        shoot_req_ = HelmInfantry::ShootCmd::STOP;
         break;
       case Mode::ENABLE:
         enabled_ = true;
@@ -396,6 +413,8 @@ class HalfHelmHead
 
     bool was_enabled = false;
     bool was_ai = false;
+    bool was_lay = false;
+    bool lay_retract_latched = false;
     bool fric_ready = false;
     uint32_t slow_div = 0U;
     uint16_t sample_seq = 0U;
@@ -461,6 +480,15 @@ class HalfHelmHead
             last_base_us = now_us;
             uint16_t bullet_cnt = base_status_.bullet_count;
             topic_bullet_count_.Publish(bullet_cnt, now_us);
+            if ((base_status_.flags & HelmInfantry::HelmBaseStatus::FLAG_REF_ONLINE) != 0U)
+            {
+              RefereeTypes::RobotGameRefereePack rg{};
+              rg.robot_status.robot_id = base_status_.robot_id;
+              rg.game_status.game_progress = base_status_.game_progress;
+              rg.launcher_data.bullet_speed = base_status_.bullet_speed;
+              rg.shot_seq = base_status_.shot_seq;
+              topic_robot_game_ref_.Publish(rg, now_us);
+            }
           }
         }
       }
@@ -519,20 +547,45 @@ class HalfHelmHead
       const bool system_active =
           req_enabled && !req_climb && imu_valid && pit_ok && neck_ok &&
           std::isfinite(fb_pit.abs_angle) && std::isfinite(fb_neck.position);
+      if (!system_active || !std::isfinite(fb_neck.position))
+      {
+        yaw_lock_rel_ = false;
+      }
+      else if (!yaw_lock_rel_ && (fb_neck.position >= 0.95f))
+      {
+        yaw_lock_rel_ = true;
+      }
+      else if (yaw_lock_rel_ && (fb_neck.position <= 0.88f))
+      {
+        yaw_lock_rel_ = false;
+      }
+      const bool yaw_lock_rel = yaw_lock_rel_;
+      const bool yaw_online =
+          base_fresh &&
+          ((base_status_.flags & HelmInfantry::HelmBaseStatus::FLAG_YAW_ONLINE) != 0U);
 
       bool neck_fire_safe = false;
       auto effective_shoot = HelmInfantry::ShootCmd::STOP;
+      bool raw_fire_req = false;
+      float target_pit_dot = 0.0f;
+      float target_pit_ddot = 0.0f;
+      float target_yaw_dot = 0.0f;
+      float target_yaw_ddot = 0.0f;
 
       if (!system_active)
       {
         motor_pit_.Relax();
         motor_neck_.Relax();
         ResetControllers();
+        mbc_.Reset(imu_valid ? ins_pit : 0.0f, imu_valid ? ins_pit_gyro : 0.0f,
+                   imu_valid ? ins_yaw_gyro : 0.0f);
         target_yaw_ = imu_valid ? ins_yaw : 0.0f;
         target_pit_ = imu_valid ? ins_pit : 0.0f;
         neck_ramp_val_ = std::isfinite(fb_neck.position) ? fb_neck.position : 0.0f;
         was_enabled = false;
         was_ai = false;
+        was_lay = false;
+        lay_retract_latched = false;
       }
       else
       {
@@ -543,6 +596,7 @@ class HalfHelmHead
           neck_ramp_val_ = fb_neck.position;
           interlock_start_ms = now_ms;
           ResetControllers();
+          mbc_.Reset(ins_pit, ins_pit_gyro, ins_yaw_gyro);
           was_enabled = true;
         }
         if (neck_edge)
@@ -568,21 +622,58 @@ class HalfHelmHead
             (pit_joint_rel >= param_.pit_joint_min) &&
             (pit_joint_rel <= param_.pit_joint_max);
         neck_fire_safe = (req_neck == HelmInfantry::NeckCmd::STAND) && neck_at_stand &&
-                         pit_in_imu_window && pit_in_joint_window;
+                         pit_in_imu_window && pit_in_joint_window && yaw_online;
 
+        bool aim_target_accepted = false;
         if (req_neck == HelmInfantry::NeckCmd::STAND)
         {
+          was_lay = false;
+          lay_retract_latched = false;
           if (ai_active)
           {
-            const float diff = WrapPi(gimbal_cmd_.yaw - ins_yaw);
-            if (std::fabs(diff) < param_.ai_yaw_safe_gate)
+            const float ai_yaw =
+                param_.yaw_imu_reverse ? -gimbal_cmd_.yaw : gimbal_cmd_.yaw;
+            const float ai_pit =
+                param_.pit_imu_reverse ? -gimbal_cmd_.pit : gimbal_cmd_.pit;
+            if (std::isfinite(ai_yaw) && std::isfinite(ai_pit) &&
+                (std::fabs(WrapPi(ai_yaw - ins_yaw)) < param_.ai_yaw_safe_gate))
             {
+              aim_target_accepted = true;
               target_yaw_ = WrapPi(
-                  target_yaw_ + std::clamp(WrapPi(gimbal_cmd_.yaw - target_yaw_),
+                  target_yaw_ + std::clamp(WrapPi(ai_yaw - target_yaw_),
                                            -param_.ai_yaw_rate * dt,
                                            param_.ai_yaw_rate * dt));
-              target_pit_ += std::clamp(gimbal_cmd_.pit - target_pit_,
+              target_pit_ += std::clamp(ai_pit - target_pit_,
                                         -param_.ai_pit_rate * dt, param_.ai_pit_rate * dt);
+
+              const float raw_yd =
+                  param_.yaw_imu_reverse ? -gimbal_cmd_.yaw_dot : gimbal_cmd_.yaw_dot;
+              const float raw_ydd =
+                  param_.yaw_imu_reverse ? -gimbal_cmd_.yaw_ddot : gimbal_cmd_.yaw_ddot;
+              const float raw_pd =
+                  param_.pit_imu_reverse ? -gimbal_cmd_.pit_dot : gimbal_cmd_.pit_dot;
+              const float raw_pdd =
+                  param_.pit_imu_reverse ? -gimbal_cmd_.pit_ddot : gimbal_cmd_.pit_ddot;
+              if (std::isfinite(raw_yd))
+              {
+                target_yaw_dot =
+                    std::clamp(raw_yd, -param_.ai_ff_omega_limit, param_.ai_ff_omega_limit);
+              }
+              if (std::isfinite(raw_ydd))
+              {
+                target_yaw_ddot =
+                    std::clamp(raw_ydd, -param_.ai_ff_accel_limit, param_.ai_ff_accel_limit);
+              }
+              if (std::isfinite(raw_pd))
+              {
+                target_pit_dot =
+                    std::clamp(raw_pd, -param_.ai_ff_omega_limit, param_.ai_ff_omega_limit);
+              }
+              if (std::isfinite(raw_pdd))
+              {
+                target_pit_ddot =
+                    std::clamp(raw_pdd, -param_.ai_ff_accel_limit, param_.ai_ff_accel_limit);
+              }
             }
             else
             {
@@ -597,11 +688,18 @@ class HalfHelmHead
             target_pit_ += gimbal_cmd_.pit * param_.manual_pit_rate * dt;
           }
         }
-        else  // NECK_LAY: 禁发 -> Pitch 收回到安全姿态 -> Yaw 对齐 -> Neck 缩回
+        else  // NECK_LAY: 禁发 -> 锁存世界 Yaw -> Pitch 收回到安全姿态 -> Yaw 对齐 -> Neck 缩回
         {
-          target_yaw_ =
-              WrapPi(target_yaw_ + gimbal_cmd_.yaw * param_.manual_yaw_rate * dt);
+          if (!was_lay)
+          {
+            target_yaw_ = ins_yaw;
+            was_lay = true;
+          }
           target_pit_ = param_.pit_lay_safe_angle;
+        }
+        if (yaw_lock_rel)
+        {
+          target_yaw_ = ins_yaw;
         }
 
         // 双重限幅: IMU 姿态限位 + Pitch 关节机械软限位
@@ -613,26 +711,41 @@ class HalfHelmHead
         target_pit_ = ins_pit + pit_err_clamped;
 
         // Neck 互锁斜坡规划
+        UNUSED(interlock_start_ms);
         float neck_goal = neck_ramp_val_;
-        const uint32_t elapsed_ms = (now_ms - interlock_start_ms).ToMillisecond();
-        if (elapsed_ms <= param_.interlock_timeout_ms)
+        if (req_neck == HelmInfantry::NeckCmd::STAND)
         {
-          if (req_neck == HelmInfantry::NeckCmd::STAND)
+          lay_retract_latched = false;
+          neck_goal = param_.neck_stand_pos;
+        }
+        else
+        {
+          const bool pit_safe =
+              std::fabs(ins_pit - param_.pit_lay_safe_angle) <= param_.pit_lay_tol;
+          const bool yaw_aligned =
+              !param_.check_yaw_align_on_lay ||
+              (yaw_online &&
+               (std::fabs(WrapPi(base_status_.yaw_motor_pos_rad -
+                                 param_.yaw_shrink_zero)) <= param_.yaw_lay_tol));
+          const bool already_laid =
+              (fb_neck.position >= (param_.neck_lay_pos - param_.neck_done_tol));
+          if (already_laid)
           {
-            neck_goal = param_.neck_stand_pos;
+            neck_goal = param_.neck_lay_pos;
           }
           else
           {
-            const bool pit_safe =
-                std::fabs(ins_pit - param_.pit_lay_safe_angle) <= param_.pit_lay_tol;
-            const bool yaw_aligned =
-                !param_.check_yaw_align_on_lay ||
-                (base_fresh &&
-                 (std::fabs(WrapPi(base_status_.yaw_motor_pos_rad -
-                                   param_.yaw_shrink_zero)) <= param_.yaw_lay_tol));
-            if (pit_safe && yaw_aligned)
+            if (pit_safe && yaw_aligned && base_fresh)
+            {
+              lay_retract_latched = true;
+            }
+            if (lay_retract_latched && pit_safe && base_fresh)
             {
               neck_goal = param_.neck_lay_pos;
+            }
+            else if (!base_fresh)
+            {
+              lay_retract_latched = false;
             }
           }
         }
@@ -640,11 +753,27 @@ class HalfHelmHead
         neck_ramp_val_ +=
             std::clamp(neck_goal - neck_ramp_val_, -neck_step, neck_step);
 
-        // 控制 Pitch (GM6020 MODE_CURRENT)
-        const float pit_omega_sp = pid_pit_angle_.Calculate(target_pit_, ins_pit, dt);
-        const float pit_curr = std::clamp(
-            pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt) + param_.pit_gravity_ff,
-            -1.0f, 1.0f);
+        // 控制 Pitch (优先 MBC + ESO，否则回退 GM6020 串级 PID)
+        float pit_curr = 0.0f;
+        if (mbc_pit_valid_)
+        {
+          const float gravity = -param_.pit_lc * std::sinf(ins_pit + param_.pit_theta);
+          GimbalMbc::Reference ref{};
+          ref.pit_dot = target_pit_dot;
+          ref.pit_ddot = target_pit_ddot;
+          float out_pit = 0.0f;
+          float out_yaw_unused = 0.0f;
+          mbc_.Step(dt, target_pit_ - ins_pit, 0.0f, ins_pit, ins_pit_gyro, ins_yaw_gyro,
+                    pit_joint_rel, 0.0f, ref, gravity, out_pit, out_yaw_unused);
+          pit_curr = std::clamp(out_pit / 2.223f, -1.0f, 1.0f);
+        }
+        else
+        {
+          const float pit_omega_sp = pid_pit_angle_.Calculate(target_pit_, ins_pit, dt);
+          pit_curr = std::clamp(
+              pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt) + param_.pit_gravity_ff,
+              -1.0f, 1.0f);
+        }
         Motor::MotorCmd pit_cmd{};
         pit_cmd.mode = Motor::ControlMode::MODE_CURRENT;
         pit_cmd.velocity = pit_curr;
@@ -655,7 +784,7 @@ class HalfHelmHead
         if (param_.neck_use_pos_mode)
         {
           neck_cmd.mode = Motor::ControlMode::MODE_POSITION;
-          neck_cmd.position = neck_goal;
+          neck_cmd.position = neck_ramp_val_;
           neck_cmd.velocity = param_.neck_ramp_rate;
         }
         else
@@ -671,8 +800,12 @@ class HalfHelmHead
         }
         DriveNeckDM(motor_neck_, fb_neck, neck_cmd, pid_neck_angle_, pid_neck_omega_);
 
-        // 发射意愿组合: 缩头时强制 STOP; 站立且 READY 时扳机按下则升级为 FIRE
-        if ((req_neck == HelmInfantry::NeckCmd::STAND) && base_fresh)
+        // 发射意愿组合: 缩头或自瞄超门限时禁发; 站立且 READY 时扳机按下升级为 FIRE
+        raw_fire_req =
+            (req_shoot == HelmInfantry::ShootCmd::FIRE) ||
+            ((req_shoot == HelmInfantry::ShootCmd::READY) && launcher_cmd_.isfire);
+        if ((req_neck == HelmInfantry::NeckCmd::STAND) && base_fresh &&
+            (!ai_active || aim_target_accepted))
         {
           if (req_shoot == HelmInfantry::ShootCmd::FIRE)
           {
@@ -742,17 +875,52 @@ class HalfHelmHead
       {
         sync.flags |= HelmInfantry::HelmCtrlSync::FLAG_UI_REFRESH;
       }
+      const bool follow_allow =
+          std::isfinite(fb_neck.position) &&
+          (((req_neck == HelmInfantry::NeckCmd::STAND) && (fb_neck.position < 0.5f)) ||
+           ((req_neck == HelmInfantry::NeckCmd::LAY) && (fb_neck.position < 0.95f)));
+      if (follow_allow)
+      {
+        sync.flags |= HelmInfantry::HelmCtrlSync::FLAG_FOLLOW_ALLOW;
+      }
+      if (yaw_lock_rel)
+      {
+        sync.flags2 |= HelmInfantry::HelmCtrlSync::FLAG2_YAW_LOCK_REL;
+      }
+      if (raw_fire_req)
+      {
+        sync.flags2 |= HelmInfantry::HelmCtrlSync::FLAG2_RAW_FIRE_REQ;
+      }
+      sync.target_yaw_dot_mrad_s = static_cast<int16_t>(
+          std::lroundf(std::clamp(target_yaw_dot * 1000.0f, -32767.0f, 32767.0f)));
+      sync.target_yaw_ddot_crad_s2 = static_cast<int16_t>(
+          std::lroundf(std::clamp(target_yaw_ddot * 100.0f, -32767.0f, 32767.0f)));
 
       sync.vx_mps =
           std::clamp(chassis_cmd_.x, -1.0f, 1.0f) * param_.max_vx_mps;
       sync.vy_mps =
           std::clamp(chassis_cmd_.y, -1.0f, 1.0f) * param_.max_vy_mps;
-      sync.vw_rads =
-          std::clamp(chassis_cmd_.z, -1.0f, 1.0f) * param_.max_vw_rads;
+      if (yaw_lock_rel)
+      {
+        if (req_neck == HelmInfantry::NeckCmd::LAY)
+        {
+          sync.vw_rads = -std::clamp(gimbal_cmd_.yaw, -1.0f, 1.0f) * param_.manual_yaw_rate;
+        }
+        else
+        {
+          sync.vw_rads = 0.0f;
+        }
+      }
+      else
+      {
+        sync.vw_rads =
+            std::clamp(chassis_cmd_.z, -1.0f, 1.0f) * param_.max_vw_rads;
+      }
       sync.target_yaw_rad = target_yaw_;
       sync.ins_yaw_rad = imu_valid ? ins_yaw : 0.0f;
       sync.ins_yaw_gyro_rads = imu_valid ? ins_yaw_gyro : 0.0f;
       sync.feed_rate_hz = param_.feed_rate_hz;
+      sync.ins_pit_rad = imu_valid ? ins_pit : 0.0f;
       topic_ctrl_sync_.Publish(sync, now_us);
 
       thread_.SleepUntil(last_wake, 1);
@@ -769,11 +937,14 @@ class HalfHelmHead
   LibXR::PID<float> pid_pit_omega_;
   LibXR::PID<float> pid_neck_angle_;
   LibXR::PID<float> pid_neck_omega_;
+  GimbalMbc mbc_;
+  bool mbc_pit_valid_ = false;
 
   LibXR::Topic topic_ctrl_sync_;
   LibXR::Topic topic_base_status_;
   LibXR::Topic topic_pit_angle_;
   LibXR::Topic topic_bullet_count_;
+  LibXR::Topic topic_robot_game_ref_;
 
   LibXR::Event head_event_;
   LibXR::Mutex mutex_;
@@ -786,6 +957,7 @@ class HalfHelmHead
   HelmInfantry::ShootCmd shoot_req_ = HelmInfantry::ShootCmd::STOP;
   bool climb_active_ = false;
   bool ui_refresh_pulse_ = false;
+  bool yaw_lock_rel_ = false;
 
   CMD::GimbalCMD gimbal_cmd_{};
   CMD::ChassisCMD chassis_cmd_{};
