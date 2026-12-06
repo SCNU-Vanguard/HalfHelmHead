@@ -300,13 +300,19 @@ class HalfHelmHead
     switch (mode)
     {
       case Mode::RELAX:
+        // 急停释放：失能上板闭环并撤回发射请求，PublishCtrlSync 同步将底盘置为 RELAX
+        // Emergency disarm: disable upper loop and clear shoot_req_ to STOP
         enabled_ = false;
         shoot_req_ = HelmInfantry::ShootCmd::STOP;
         break;
       case Mode::ENABLE:
+        // 请求使能上板闭环；实际激活仍受爬坡互锁、IMU 保鲜与电机在线门控
+        // Arm upper control; RunLoop still gates activation on climb, IMU, and motors
         enabled_ = true;
         break;
       case Mode::NECK_LAY:
+        // 仅在姿态变化时置位边沿标志，触发缩头互锁规划
+        // Latch edge only on pose change to trigger retract interlock planning
         if (neck_cmd_ != HelmInfantry::NeckCmd::LAY)
         {
           neck_cmd_ = HelmInfantry::NeckCmd::LAY;
@@ -314,6 +320,8 @@ class HalfHelmHead
         }
         break;
       case Mode::NECK_STAND:
+        // 仅在姿态变化时置位边沿标志，触发抬头伸出规划
+        // Latch edge only on pose change to trigger stand/extend planning
         if (neck_cmd_ != HelmInfantry::NeckCmd::STAND)
         {
           neck_cmd_ = HelmInfantry::NeckCmd::STAND;
@@ -321,6 +329,8 @@ class HalfHelmHead
         }
         break;
       case Mode::CHASSIS_RELAX:
+        // 底盘模式不在上板执行，写入 HelmCtrlSync 透传给下板 HalfHelmBase
+        // Chassis modes are relayed to HalfHelmBase via HelmCtrlSync
         chassis_mode_ = HelmInfantry::ChassisMode::RELAX;
         break;
       case Mode::CHASSIS_FOLLOW:
@@ -333,21 +343,33 @@ class HalfHelmHead
         chassis_mode_ = HelmInfantry::ChassisMode::ROTOR;
         break;
       case Mode::SHOOT_STOP:
+        // 停转摩擦轮并禁止拨弹
+        // Stop friction wheels and disarm feeder
         shoot_req_ = HelmInfantry::ShootCmd::STOP;
         break;
       case Mode::SHOOT_READY:
+        // 起转摩擦轮预热，实际击发由 launcher_cmd_.isfire 升级为 FIRE
+        // Spin up friction wheels; trigger pull promotes READY -> FIRE
         shoot_req_ = HelmInfantry::ShootCmd::READY;
         break;
       case Mode::SHOOT_FIRE:
+        // 强制连续击发请求，仍须经过抬头安全窗、摩擦轮就绪与自瞄门控
+        // Continuous fire request; still gated by neck/friction/AI safety checks
         shoot_req_ = HelmInfantry::ShootCmd::FIRE;
         break;
       case Mode::CLIMB_OFF:
+        // 退出爬坡互锁，恢复上板闭环激活资格
+        // Clear climb interlock so upper-board loop can re-activate
         climb_active_ = false;
         break;
       case Mode::CLIMB_ON:
+        // 激活爬坡互锁：强制 system_active 为 false 以释放 Pitch 与 Neck 电机
+        // Enable climb interlock: forces system_active false to relax Pitch and Neck
         climb_active_ = true;
         break;
       case Mode::UI_REFRESH:
+        // 单周期 UI 刷新脉冲，在 RunLoop 中读取并清零后置位 FLAG_UI_REFRESH
+        // One-shot UI refresh pulse, consumed by RunLoop into FLAG_UI_REFRESH
         ui_refresh_pulse_ = true;
         break;
     }
@@ -508,6 +530,8 @@ class HalfHelmHead
    */
   bool UpdateFrics(bool allow_spin, bool base_fresh, uint32_t period_ms)
   {
+    // 200 Hz (5 ms) 轮询三路 VESC 摩擦轮反馈，任一路离线或未入窗均阻断就绪标志
+    // Poll all 3 VESC ESCs at 200 Hz; any offline or out-of-band wheel blocks readiness
     bool all_online = true;
     bool all_at_speed = true;
     for (size_t i = 0; i < 3U; ++i)
@@ -525,6 +549,8 @@ class HalfHelmHead
       }
     }
 
+    // 停转、失能或下板断链时发送 0 mA 自由滑行指令（区别于 0 RPM 主动制动）
+    // Send 0 mA Relax() for freewheel coasting when disarmed or base link is stale
     if (!allow_spin || !base_fresh)
     {
       for (size_t i = 0; i < 3U; ++i)
@@ -535,18 +561,24 @@ class HalfHelmHead
       return false;
     }
 
+    // 允许起转时以目标机械转速驱动三路 VESC
+    // Command target RPM on all 3 VESC ESCs while spin is allowed
     for (size_t i = 0; i < 3U; ++i)
     {
       frics_[i]->SetTargetRpm(param_.fric_target_rpm);
       static_cast<void>(frics_[i]->Send());
     }
 
+    // 任一路失联或转速跌出容差窗口即清零稳态驻留计时
+    // Reset dwell timer whenever any ESC drops offline or outside the speed window
     if (!all_online || !all_at_speed)
     {
       fric_ready_acc_ms_ = 0U;
       return false;
     }
 
+    // 连续满足转速条件累计达到 fric_ready_ms 后置位就绪
+    // Require steady speed for fric_ready_ms before asserting fric_ready
     if (fric_ready_acc_ms_ < param_.fric_ready_ms)
     {
       fric_ready_acc_ms_ += period_ms;
@@ -676,6 +708,10 @@ class HalfHelmHead
   void StepInactiveState(bool imu_valid, float ins_pit, float ins_pit_gyro, float ins_yaw,
                          float ins_yaw_gyro, float neck_pos, LoopState& state)
   {
+    // 未激活（RELAX、爬坡互锁、IMU 失效或电机离线）：释放 Pitch/Neck
+    // 并锁存当前实际姿态，防止切回使能时跳变 Inactive (RELAX, climb interlock, stale IMU,
+    // or offline motor): relax outputs and track current IMU/joint states for bumpless
+    // re-enable
     motor_pit_.Relax();
     motor_neck_.Relax();
     ResetControllers();
@@ -736,6 +772,8 @@ class HalfHelmHead
                          const Motor::Feedback& fb_neck, LoopState& state,
                          ActiveFrameCmd& out)
   {
+    // 首次使能或从 RELAX/爬坡互锁恢复：以当前姿态与关节位置初始化设定点并复位 PID/MBC ESO
+    // On activation edge: snap setpoints to live feedback and reset PID + MBC ESO states
     if (!state.was_enabled)
     {
       target_yaw_ = ins_yaw;
@@ -751,6 +789,9 @@ class HalfHelmHead
       state.interlock_start_ms = now_ms;
     }
 
+    // 仅在自动模式、上位机云台在线且处于抬头作战态时启用自瞄路径；手/自瞄切换沿对齐当前姿态
+    // Enable AI path only in CMD_AUTO_CTRL with AI gimbal online and NECK_STAND; snap on
+    // manual<->AI transitions
     const bool ai_active = (cmd_.GetCtrlMode() == CMD::Mode::CMD_AUTO_CTRL) &&
                            cmd_.GetAIGimbalStatus() &&
                            (req_neck == HelmInfantry::NeckCmd::STAND);
@@ -761,6 +802,9 @@ class HalfHelmHead
       state.was_ai = ai_active;
     }
 
+    // 头部安全射角门控：要求抬头到位、Pitch 同时处于 IMU 与关节软限位内、且下板 Yaw
+    // 电机在线 Safe firing window: neck stood up, pitch inside both IMU and joint
+    // windows, and base Yaw online
     const bool neck_at_stand =
         std::fabs(fb_neck.position - param_.neck_stand_pos) <= param_.neck_done_tol;
     const bool pit_in_imu_window =
@@ -770,6 +814,8 @@ class HalfHelmHead
     out.neck_fire_safe = (req_neck == HelmInfantry::NeckCmd::STAND) && neck_at_stand &&
                          pit_in_imu_window && pit_in_joint_window && yaw_online;
 
+    // Yaw/Pitch 目标规划与前馈提取
+    // Target trajectory & feedforward generation for Yaw/Pitch
     bool aim_target_accepted = false;
     if (req_neck == HelmInfantry::NeckCmd::STAND)
     {
@@ -777,6 +823,10 @@ class HalfHelmHead
       state.lay_retract_latched = false;
       if (ai_active)
       {
+        // 自瞄路径：按 pit_imu_reverse/yaw_imu_reverse
+        // 对齐极性，检查偏角安全门限后做斜率限幅与前馈限幅 AI path: apply IMU polarity
+        // flags, gate yaw error by ai_yaw_safe_gate, slew-limit setpoints, and clamp
+        // velocity/acceleration feedforward for GimbalMbc
         const float ai_yaw = param_.yaw_imu_reverse ? -gimbal_cmd_.yaw : gimbal_cmd_.yaw;
         const float ai_pit = param_.pit_imu_reverse ? -gimbal_cmd_.pit : gimbal_cmd_.pit;
         if (std::isfinite(ai_yaw) && std::isfinite(ai_pit) &&
@@ -820,12 +870,17 @@ class HalfHelmHead
         }
         else
         {
+          // 自瞄目标无效或超出安全偏角门限：保持当前姿态且维持 aim_target_accepted =
+          // false 以阻断击发 Invalid or out-of-gate AI target: hold current pose and keep
+          // aim_target_accepted false
           target_yaw_ = ins_yaw;
           target_pit_ = ins_pit;
         }
       }
       else
       {
+        // 手动路径：按固定角速率积分遥控杆量（无前馈）
+        // Manual path: integrate stick inputs at manual rates (zero feedforward)
         target_yaw_ = WrapPi(target_yaw_ + gimbal_cmd_.yaw * param_.manual_yaw_rate * dt);
         target_pit_ += gimbal_cmd_.pit * param_.manual_pit_rate * dt;
       }
@@ -833,6 +888,8 @@ class HalfHelmHead
     else  // NECK_LAY: 禁发 -> 锁存世界 Yaw -> Pitch 收回到安全姿态 -> Yaw 对齐 -> Neck
           // 缩回
     {
+      // 进入缩头态首周期锁存世界 Yaw，Pitch 目标固定为安全收拢角 pit_lay_safe_angle
+      // Latch world yaw on NECK_LAY entry and command Pitch to pit_lay_safe_angle
       if (!state.was_lay)
       {
         target_yaw_ = ins_yaw;
@@ -840,6 +897,9 @@ class HalfHelmHead
       }
       target_pit_ = param_.pit_lay_safe_angle;
     }
+    // 当颈部处于缩回深区（FLAG2_YAW_LOCK_REL 置位）时，将世界 Yaw 设定点钉在当前 IMU
+    // Yaw，由下板锁相对零位 While retracted (FLAG2_YAW_LOCK_REL active), pin target_yaw_
+    // to ins_yaw while lower board locks relative zero
     if (yaw_lock_rel)
     {
       target_yaw_ = ins_yaw;
@@ -853,7 +913,10 @@ class HalfHelmHead
         std::clamp(target_pit_ - ins_pit, min_delta_pos, max_delta_pos);
     target_pit_ = ins_pit + pit_err_clamped;
 
-    // Neck 互锁斜坡规划
+    // Neck 互锁斜坡规划：抬头直接斜坡至 neck_stand_pos；缩头须先满足 Pitch
+    // 安全角、下板保鲜与 Yaw 对齐后锁存回拉 Neck interlock ramp: STAND ramps directly;
+    // LAY requires pitch safe, base fresh, and optional yaw alignment before latching
+    // retraction
     UNUSED(state.interlock_start_ms);
     float neck_goal = neck_ramp_val_;
     if (req_neck == HelmInfantry::NeckCmd::STAND)
@@ -874,20 +937,28 @@ class HalfHelmHead
           (fb_neck.position >= (param_.neck_lay_pos - param_.neck_done_tol));
       if (already_laid)
       {
+        // 已在缩头到位区：直接保持缩头目标位置
+        // Already inside stowed zone: hold neck_lay_pos directly
         neck_goal = param_.neck_lay_pos;
       }
       else
       {
+        // 首次满足 Pitch 安全、Yaw 对齐与下板链路保鲜时锁存缩回许可
+        // Latch retraction once pitch-safe, yaw-aligned, and base link are all satisfied
         if (pit_safe && yaw_aligned && base_fresh)
         {
           state.lay_retract_latched = true;
         }
+        // 已锁存回拉期间允许 Yaw 随底盘略微偏离，但仍要求 Pitch 安全且下板链路保鲜
+        // During latched retraction, keep moving while pitch stays safe and base is fresh
         if (state.lay_retract_latched && pit_safe && base_fresh)
         {
           neck_goal = param_.neck_lay_pos;
         }
         else if (!base_fresh)
         {
+          // 下板断链时撤销锁存，避免盲目继续缩回
+          // Clear latch if base status link goes stale
           state.lay_retract_latched = false;
         }
       }
@@ -895,11 +966,14 @@ class HalfHelmHead
     const float neck_step = param_.neck_ramp_rate * dt;
     neck_ramp_val_ += std::clamp(neck_goal - neck_ramp_val_, -neck_step, neck_step);
 
-    // 控制 Pitch (优先 MBC + ESO，否则回退 GM6020 串级 PID)
+    // 控制 Pitch GM6020：优先使用 GimbalMbc +
+    // ESO（含重力矩与自瞄角速度/角加速度前馈），否则回退串级 PID + 静态重力偏置前馈 Pitch
+    // GM6020 control: prefer GimbalMbc + ESO with gravity model and AI Reference
+    // feedforward; fallback to cascade PID + static pit_gravity_ff bias
     float pit_curr = 0.0f;
     if (mbc_pit_valid_)
     {
-      const float gravity = -param_.pit_lc * std::sinf(ins_pit + param_.pit_theta);
+      const float gravity = -param_.pit_lc * std::sin(ins_pit + param_.pit_theta);
       GimbalMbc::Reference ref{};
       ref.pit_dot = out.target_pit_dot;
       ref.pit_ddot = out.target_pit_ddot;
@@ -907,6 +981,8 @@ class HalfHelmHead
       float out_yaw_unused = 0.0f;
       mbc_.Step(dt, target_pit_ - ins_pit, 0.0f, ins_pit, ins_pit_gyro, ins_yaw_gyro,
                 pit_joint_rel, 0.0f, ref, gravity, out_pit, out_yaw_unused);
+      // 将 MBC 输出力矩 (N·m) 按 GM6020 力矩常数换算为 [-1, 1] 归一化电流指令
+      // Normalize MBC torque (N·m) to GM6020 [-1, 1] current command
       pit_curr = std::clamp(out_pit / 2.223f, -1.0f, 1.0f);
     }
     else
@@ -921,7 +997,10 @@ class HalfHelmHead
     pit_cmd.velocity = pit_curr;
     motor_pit_.Control(pit_cmd);
 
-    // 控制 Neck (POS_MODE 或 MIT 串级)
+    // 控制 Neck DM4310：neck_use_pos_mode 为 true 时下发 POS_MODE
+    // 位置速度帧，否则运行关节角串级 PID 并以 MIT 纯力矩/阻尼驱动 Neck DM4310 control:
+    // MODE_POSITION (POS_MODE) when neck_use_pos_mode is true, else cascade angle/rate
+    // PID via MODE_MIT; DriveDMMotorCmd handles enable/fault/over-temp
     Motor::MotorCmd neck_cmd{};
     if (param_.neck_use_pos_mode)
     {
@@ -943,7 +1022,12 @@ class HalfHelmHead
     HelmInfantry::DriveDMMotorCmd(motor_neck_, fb_neck, neck_cmd, pid_neck_angle_,
                                   pid_neck_omega_);
 
-    // 发射意愿组合: 缩头或自瞄超门限时禁发; 站立且 READY 时扳机按下升级为 FIRE
+    // 发射意愿组合：raw_fire_req 保留原始扳机请求（写入 FLAG2_RAW_FIRE_REQ）；
+    // effective_shoot 仅在抬头态、下板链路保鲜且满足击发门控（MANUAL
+    // 绕过自瞄窗，AI/DEFAULT 在 ai_active 时须 aim_target_accepted）后才允许 READY/FIRE
+    // Shoot arbitration: raw_fire_req preserves raw trigger pull (for
+    // FLAG2_RAW_FIRE_REQ); effective_shoot requires NECK_STAND, fresh base link, and
+    // (FireMode::MANUAL or non-AI or aim_target_accepted)
     out.raw_fire_req =
         (req_shoot == HelmInfantry::ShootCmd::FIRE) ||
         ((req_shoot == HelmInfantry::ShootCmd::READY) && launcher_cmd_.isfire);
@@ -1007,6 +1091,9 @@ class HalfHelmHead
                        float ins_yaw_gyro, float ins_pit, const ActiveFrameCmd& frame,
                        LoopState& state)
   {
+    // 1 kHz 打包 HelmCtrlSync：单调递增序号（1..65535）、回显下板授权纪元并汇总状态标志位
+    // Pack 1 kHz HelmCtrlSync: monotonic sample_seq (1..65535), echoed auth_epoch, and
+    // status/interlock bitmasks
     state.sample_seq = static_cast<uint16_t>(
         (state.sample_seq == 65535U) ? 1U : (state.sample_seq + 1U));
     HelmInfantry::HelmCtrlSync sync{};
@@ -1046,6 +1133,8 @@ class HalfHelmHead
     {
       sync.flags |= HelmInfantry::HelmCtrlSync::FLAG_UI_REFRESH;
     }
+    // 颈部未进入深度缩回区前才允许底盘随动，防止缩头机械干涉下大 Yaw 随动旋转
+    // Allow chassis follow only before the neck enters deep stow travel
     const bool follow_allow =
         std::isfinite(neck_pos) &&
         (((req_neck == HelmInfantry::NeckCmd::STAND) && (neck_pos < 0.5f)) ||
@@ -1063,12 +1152,15 @@ class HalfHelmHead
       sync.flags2 |= HelmInfantry::HelmCtrlSync::FLAG2_RAW_FIRE_REQ;
     }
     sync.target_yaw_dot_mrad_s = static_cast<int16_t>(
-        std::lroundf(std::clamp(frame.target_yaw_dot * 1000.0f, -32767.0f, 32767.0f)));
+        std::lround(std::clamp(frame.target_yaw_dot * 1000.0f, -32767.0f, 32767.0f)));
     sync.target_yaw_ddot_crad_s2 = static_cast<int16_t>(
-        std::lroundf(std::clamp(frame.target_yaw_ddot * 100.0f, -32767.0f, 32767.0f)));
+        std::lround(std::clamp(frame.target_yaw_ddot * 100.0f, -32767.0f, 32767.0f)));
 
     sync.vx_mps = std::clamp(chassis_cmd_.x, -1.0f, 1.0f) * param_.max_vx_mps;
     sync.vy_mps = std::clamp(chassis_cmd_.y, -1.0f, 1.0f) * param_.max_vy_mps;
+    // 锁大 Yaw 相对零位期间：缩头态将操作手 Yaw 杆量映射为底盘自转角速度
+    // vw，抬头复位过渡期置零 Under yaw_lock_rel: route manual Yaw stick to chassis vw
+    // while NECK_LAY, else zero
     if (yaw_lock_rel)
     {
       if (req_neck == HelmInfantry::NeckCmd::LAY)
@@ -1139,6 +1231,8 @@ class HalfHelmHead
       const auto& fb_pit = motor_pit_.GetFeedback();
       const auto& fb_neck = motor_neck_.GetFeedback();
 
+      // 按极性配置统一 IMU 欧拉角与角速度至标准 FLU 坐标，并发布 Pitch 相对机械零点角
+      // Align IMU Euler/gyro signs to FLU via reverse flags and publish relative Pitch
       const float ins_yaw = param_.yaw_imu_reverse ? -euler_.Yaw() : euler_.Yaw();
       const float ins_pit = param_.pit_imu_reverse ? -euler_.Pitch() : euler_.Pitch();
       const float ins_yaw_gyro = param_.yaw_imu_reverse ? -gyro_.z() : gyro_.z();
@@ -1177,9 +1271,13 @@ class HalfHelmHead
         ui_refresh_pulse_ = false;
       }
 
+      // 激活门控：同时要求 ENABLE、非爬坡互锁、IMU 保鲜且 Pitch/Neck 反馈有效
+      // Active gate: requires ENABLE, no climb interlock, fresh IMU, and online motors
       const bool system_active = req_enabled && !req_climb && imu_valid && pit_ok &&
                                  neck_ok && std::isfinite(fb_pit.abs_angle) &&
                                  std::isfinite(fb_neck.position);
+      // 大 Yaw 相对零位锁存滞回：颈部位置 >= 0.95 rad 置位，<= 0.88 rad 退出；失活时清零
+      // Hysteresis for FLAG2_YAW_LOCK_REL: latch >= 0.95 rad, release <= 0.88 rad
       if (!system_active || !std::isfinite(fb_neck.position))
       {
         yaw_lock_rel_ = false;
@@ -1210,6 +1308,8 @@ class HalfHelmHead
                           ins_pit_gyro, pit_joint_rel, fb_neck, state, frame);
       }
 
+      // 200 Hz（每 5 拍）执行三路 VESC 摩擦轮监督：仅激活、抬头且非 SHOOT_STOP 时允许起转
+      // Supervise 3x VESC friction wheels at 200 Hz (every 5 ticks)
       if ((state.slow_div++ % 5U) == 0U)
       {
         const bool allow_fric = system_active &&
@@ -1218,6 +1318,9 @@ class HalfHelmHead
         state.fric_ready = UpdateFrics(allow_fric, base_fresh, 5U);
       }
 
+      // 最终击发降级门控：摩擦轮未就绪、头部未处安全射角、下板断链或失活时禁止 FIRE
+      // Final fire safety downgrade: block FIRE unless friction, pose, base, and system
+      // are all ready
       if (!state.fric_ready || !frame.neck_fire_safe || !base_fresh || !system_active)
       {
         if (frame.effective_shoot == HelmInfantry::ShootCmd::FIRE)
