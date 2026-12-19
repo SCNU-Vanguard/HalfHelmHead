@@ -33,6 +33,10 @@ depends:
 #include "timebase.hpp"
 #include "transform.hpp"
 
+#ifdef ENABLE_GIMBAL_DEBUG
+#include "gimbal_debug.hpp"
+#endif
+
 /**
  * @brief 2026 半舵缩头步兵上板参数配置结构体。
  *        Upper-board configuration parameters for the 2026 Half-Helm infantry.
@@ -534,10 +538,16 @@ class HalfHelmHead
     // Poll all 3 VESC ESCs at 200 Hz; any offline or out-of-band wheel blocks readiness
     bool all_online = true;
     bool all_at_speed = true;
+#ifdef ENABLE_GIMBAL_DEBUG
+    bool fric_online[3]{};
+#endif
     for (size_t i = 0; i < 3U; ++i)
     {
       const bool ok = (frics_[i]->Update() == LibXR::ErrorCode::OK);
       const float rpm = frics_[i]->GetMechRpm();
+#ifdef ENABLE_GIMBAL_DEBUG
+      fric_online[i] = ok;
+#endif
       if (!ok || !std::isfinite(rpm))
       {
         all_online = false;
@@ -548,6 +558,9 @@ class HalfHelmHead
         all_at_speed = false;
       }
     }
+#ifdef ENABLE_GIMBAL_DEBUG
+    GimbalDebug::CaptureFricOnline(fric_online);
+#endif
 
     // 停转、失能或下板断链时发送 0 mA 自由滑行指令（区别于 0 RPM 主动制动）
     // Send 0 mA Relax() for freewheel coasting when disarmed or base link is stale
@@ -1228,6 +1241,9 @@ class HalfHelmHead
 
       const bool pit_ok = (motor_pit_.Update() == LibXR::ErrorCode::OK);
       const bool neck_ok = (motor_neck_.Update() == LibXR::ErrorCode::OK);
+#ifdef ENABLE_GIMBAL_DEBUG
+      GimbalDebug::CaptureMotorOnline(pit_ok, neck_ok);
+#endif
       const auto& fb_pit = motor_pit_.GetFeedback();
       const auto& fb_neck = motor_neck_.GetFeedback();
 
