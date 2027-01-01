@@ -33,6 +33,10 @@ depends:
 #include "timebase.hpp"
 #include "transform.hpp"
 
+#ifdef ENABLE_GIMBAL_DEBUG
+#include "gimbal_debug.hpp"
+#endif
+
 /**
  * @brief 2026 半舵缩头步兵上板参数配置结构体。
  *        Upper-board configuration parameters for the 2026 Half-Helm infantry.
@@ -534,10 +538,16 @@ class HalfHelmHead
     // Poll all 3 VESC ESCs at 200 Hz; any offline or out-of-band wheel blocks readiness
     bool all_online = true;
     bool all_at_speed = true;
+#ifdef ENABLE_GIMBAL_DEBUG
+    bool fric_online[3]{};
+#endif
     for (size_t i = 0; i < 3U; ++i)
     {
       const bool ok = (frics_[i]->Update() == LibXR::ErrorCode::OK);
       const float rpm = frics_[i]->GetMechRpm();
+#ifdef ENABLE_GIMBAL_DEBUG
+      fric_online[i] = ok;
+#endif
       if (!ok || !std::isfinite(rpm))
       {
         all_online = false;
@@ -548,6 +558,9 @@ class HalfHelmHead
         all_at_speed = false;
       }
     }
+#ifdef ENABLE_GIMBAL_DEBUG
+    GimbalDebug::CaptureFricOnline(fric_online);
+#endif
 
     // 停转、失能或下板断链时发送 0 mA 自由滑行指令（区别于 0 RPM 主动制动）
     // Send 0 mA Relax() for freewheel coasting when disarmed or base link is stale
@@ -713,6 +726,9 @@ class HalfHelmHead
     // or offline motor): relax outputs and track current IMU/joint states for bumpless
     // re-enable
     motor_pit_.Relax();
+#ifdef ENABLE_GIMBAL_DEBUG
+    GimbalDebug::CapturePitchControl(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
     motor_neck_.Relax();
     ResetControllers();
     mbc_.Reset(imu_valid ? ins_pit : 0.0f, imu_valid ? ins_pit_gyro : 0.0f,
@@ -970,7 +986,12 @@ class HalfHelmHead
     // ESO（含重力矩与自瞄角速度/角加速度前馈），否则回退串级 PID + 静态重力偏置前馈 Pitch
     // GM6020 control: prefer GimbalMbc + ESO with gravity model and AI Reference
     // feedforward; fallback to cascade PID + static pit_gravity_ff bias
+    constexpr float PIT_TORQUE_PER_UNIT_CURRENT_NM = 2.223f;
     float pit_curr = 0.0f;
+#ifdef ENABLE_GIMBAL_DEBUG
+    float pit_fb_torque_nm = 0.0f;
+    float pit_eso_torque_nm = 0.0f;
+#endif
     if (mbc_pit_valid_)
     {
       const float gravity = -param_.pit_lc * std::sin(ins_pit + param_.pit_theta);
@@ -983,19 +1004,31 @@ class HalfHelmHead
                 pit_joint_rel, 0.0f, ref, gravity, out_pit, out_yaw_unused);
       // 将 MBC 输出力矩 (N·m) 按 GM6020 力矩常数换算为 [-1, 1] 归一化电流指令
       // Normalize MBC torque (N·m) to GM6020 [-1, 1] current command
-      pit_curr = std::clamp(out_pit / 2.223f, -1.0f, 1.0f);
+      pit_curr = std::clamp(out_pit / PIT_TORQUE_PER_UNIT_CURRENT_NM, -1.0f, 1.0f);
+#ifdef ENABLE_GIMBAL_DEBUG
+      const auto& terms = mbc_.GetTerms();
+      pit_fb_torque_nm = terms.fb_pit;
+      pit_eso_torque_nm = terms.eso_pit;
+#endif
     }
     else
     {
       const float pit_omega_sp = pid_pit_angle_.Calculate(target_pit_, ins_pit, dt);
-      pit_curr = std::clamp(pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt) +
-                                param_.pit_gravity_ff,
-                            -1.0f, 1.0f);
+      const float pit_fb_curr = pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt);
+      pit_curr = std::clamp(pit_fb_curr + param_.pit_gravity_ff, -1.0f, 1.0f);
+#ifdef ENABLE_GIMBAL_DEBUG
+      pit_fb_torque_nm = pit_fb_curr * PIT_TORQUE_PER_UNIT_CURRENT_NM;
+#endif
     }
     Motor::MotorCmd pit_cmd{};
     pit_cmd.mode = Motor::ControlMode::MODE_CURRENT;
     pit_cmd.velocity = pit_curr;
     motor_pit_.Control(pit_cmd);
+#ifdef ENABLE_GIMBAL_DEBUG
+    GimbalDebug::CapturePitchControl(target_pit_ - ins_pit, pit_fb_torque_nm,
+                                     pit_eso_torque_nm,
+                                     pit_curr * PIT_TORQUE_PER_UNIT_CURRENT_NM);
+#endif
 
     // 控制 Neck DM4310：neck_use_pos_mode 为 true 时下发 POS_MODE
     // 位置速度帧，否则运行关节角串级 PID 并以 MIT 纯力矩/阻尼驱动 Neck DM4310 control:
@@ -1228,6 +1261,9 @@ class HalfHelmHead
 
       const bool pit_ok = (motor_pit_.Update() == LibXR::ErrorCode::OK);
       const bool neck_ok = (motor_neck_.Update() == LibXR::ErrorCode::OK);
+#ifdef ENABLE_GIMBAL_DEBUG
+      GimbalDebug::CaptureMotorOnline(pit_ok, neck_ok);
+#endif
       const auto& fb_pit = motor_pit_.GetFeedback();
       const auto& fb_neck = motor_neck_.GetFeedback();
 
